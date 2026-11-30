@@ -116,6 +116,10 @@ class SekurakPanel extends HTMLElement {
           </div>
           <div id="list"></div>
         </div>
+        <div class="card">
+          <h2>Ostatnie zdarzenia</h2>
+          <div id="events"></div>
+        </div>
       </div>
       <datalist id="dl-trig"></datalist>
       <datalist id="dl-arm"></datalist>
@@ -159,6 +163,7 @@ class SekurakPanel extends HTMLElement {
     this._renderArm(false);
     this._renderAuto(false);
     this._renderList();
+    this._renderEvents();
   }
 
   _fillDatalists() {
@@ -281,6 +286,42 @@ class SekurakPanel extends HTMLElement {
     }
   }
 
+  _renderEvents() {
+    const e = this._entry;
+    const box = this.shadowRoot.getElementById("events");
+    if (!e || !box) return;
+    const ev = e.zdarzenia || [];
+    if (!ev.length) {
+      box.innerHTML = `<div class="empty">Na razie nic. Tu zobaczysz każdą zmianę czujnika i czy poszedł alarm, a jak nie, to czemu.</div>`;
+      return;
+    }
+    const fmt = (t) => new Date(t * 1000).toLocaleString("pl-PL", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    box.innerHTML = `<table>
+      <tr><th>Kiedy</th><th>Co</th><th class="hide-m">Stan</th><th>Wynik</th></tr>
+      ${ev.map((x) => {
+        const cls = /alarm wysłany/.test(x.wynik) ? "alarm" : "";
+        return `<tr><td style="white-space:nowrap">${esc(fmt(x.t))}</td>
+          <td>${esc(x.name)}${x.entity_id ? `<div class="ent">${esc(x.entity_id)}</div>` : ""}</td>
+          <td class="hide-m">${x.state != null ? `<span class="st">${esc(x.state)}</span>` : ""}</td>
+          <td>${cls ? `<span class="st alarm">${esc(x.wynik)}</span>` : esc(x.wynik)}</td></tr>`;
+      }).join("")}
+    </table>`;
+  }
+
+  async _test(s, btn) {
+    if (!s) return;
+    btn.disabled = true;
+    try {
+      await this._hass.callWS({ type: "sekurak/sensor/test", entry_id: this._entryId, sensor_id: s.id });
+      btn.textContent = "Wysłano";
+      setTimeout(() => this._load(), 500);
+    } catch (err) {
+      this._err = err.message || String(err);
+      this._render();
+    }
+    setTimeout(() => { btn.disabled = false; btn.textContent = "Test"; }, 3000);
+  }
+
   _stateCell(s) {
     const st = this._hass && this._hass.states[s.entity_id];
     const state = st ? st.state : "brak encji";
@@ -289,7 +330,9 @@ class SekurakPanel extends HTMLElement {
   }
 
   _isAlarm(state, invert) {
-    return invert ? ["off", "closed", "disarmed"].includes(state) : ["triggered", "on", "open"].includes(state);
+    return invert
+      ? ["off", "closed", "disarmed", "locked"].includes(state)
+      : ["triggered", "on", "open", "opening", "unlocked", "unlocking"].includes(state);
   }
 
   _renderList() {
@@ -310,6 +353,7 @@ class SekurakPanel extends HTMLElement {
           <td class="hide-m">${s.invert ? "tak" : "nie"}</td>
           <td data-state="${esc(s.id)}">${this._stateCell(s)}</td>
           <td style="white-space:nowrap;text-align:right">
+            <button class="flat" data-test="${esc(s.id)}" title="Wyślij na fon alarm z nazwą tego czujnika">Test</button>
             <button class="flat" data-edit="${esc(s.id)}">Edytuj</button>
             <button class="del" data-del="${esc(s.id)}">Usuń</button>
           </td></tr>`
@@ -318,6 +362,9 @@ class SekurakPanel extends HTMLElement {
     </table>`;
     box.querySelectorAll("[data-edit]").forEach((b) =>
       b.addEventListener("click", () => this._openForm(e.czujniki.find((s) => s.id === b.dataset.edit)))
+    );
+    box.querySelectorAll("[data-test]").forEach((b) =>
+      b.addEventListener("click", () => this._test(e.czujniki.find((s) => s.id === b.dataset.test), b))
     );
     box.querySelectorAll("[data-del]").forEach((b) =>
       b.addEventListener("click", () => this._delete(e.czujniki.find((s) => s.id === b.dataset.del)))

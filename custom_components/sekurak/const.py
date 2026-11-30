@@ -50,10 +50,10 @@ def conf_entities(typ: str) -> str:
 
 
 # Domeny encji, które mogą wyzwalać alarm, i ich "aktywne" stany
-TRIGGER_DOMAINS = ["alarm_control_panel", "binary_sensor", "input_boolean", "switch"]
-ACTIVE_STATES = {"triggered", "on", "open"}
+TRIGGER_DOMAINS = ["alarm_control_panel", "binary_sensor", "input_boolean", "switch", "cover", "lock"]
+ACTIVE_STATES = {"triggered", "on", "open", "opening", "unlocked", "unlocking"}
 # Stany "spoczynku" – przy odwróconym sygnale to one odpalają alarm
-REST_STATES = {"off", "closed", "disarmed"}
+REST_STATES = {"off", "closed", "disarmed", "locked"}
 
 # ---- lista czujników (v1.0.16) ----
 CONF_SENSORS = "czujniki"  # lista: {id, entity_id, name, typ, invert}
@@ -90,7 +90,14 @@ def is_armed(state: str | None) -> bool:
     """Uzbrojony = armed_* (Ropam / alarm_control_panel), triggered albo on."""
     if not state:
         return False
-    return state.startswith("armed_") or state in ("on", "triggered", "pending")
+    s = state.lower()
+    if s in NOT_ARMED_STATES:
+        return False
+    return s.startswith("arm") or s.startswith("uzbroj") or s in ("on", "triggered", "pending")
+
+
+# te nigdy nie są "uzbrojone" (arming = centrala dopiero odlicza swój czas na wyjście)
+NOT_ARMED_STATES = {"disarmed", "disarming", "arming", "off", "unknown", "unavailable", "rozbrojony", "rozbrojone"}
 
 # Przełączniki ze starej automatyzacji YAML – gaszone po wyciszeniu na telefonie
 LEGACY_HELPERS = {

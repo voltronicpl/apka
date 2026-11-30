@@ -38,7 +38,7 @@ from .const import (
 PANEL_URL = "sekurak"
 STATIC_URL = "/sekurak_static"
 PANEL_JS = "sekurak-panel.js"
-PANEL_VERSION = "1.0.19"
+PANEL_VERSION = "1.0.20"
 
 
 async def async_setup_panel(hass: HomeAssistant) -> None:
@@ -65,6 +65,7 @@ async def async_setup_panel(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_save_sensor)
     websocket_api.async_register_command(hass, ws_delete_sensor)
     websocket_api.async_register_command(hass, ws_settings)
+    websocket_api.async_register_command(hass, ws_test_sensor)
 
 
 def _entry(hass: HomeAssistant, entry_id: str):
@@ -80,6 +81,8 @@ def _arm_status(hass: HomeAssistant, entry) -> str:
     if not ent:
         return "brak"
     st = hass.states.get(ent)
+    if st is not None and st.state == "arming":
+        return "wyjscie"
     if not is_armed(st.state if st else None):
         return "rozbrojone"
     sek = hass.data.get(DOMAIN, {}).get(entry.entry_id)
@@ -113,6 +116,7 @@ def _entry_info(hass: HomeAssistant, entry) -> dict[str, Any]:
         "auto_opoznienie": int(opts.get(CONF_AUTO_DELAY, DEFAULT_AUTO_DELAY)),
         "kod_ustawiony": bool(opts.get(CONF_ARM_CODE)),
         "auto_at": sek.auto_at if sek else None,
+        "zdarzenia": list(sek.events) if sek else [],
         "da_sie_uzbroic": (opts.get(CONF_ARM_ENTITY) or "").split(".", 1)[0] in ARMABLE_DOMAINS,
         "status": _arm_status(hass, entry),
         "aktywne": [t for t, v in (sek.active.items() if sek else []) if v],
@@ -246,4 +250,26 @@ def ws_settings(hass: HomeAssistant, connection, msg) -> None:
     if msg.get("kod") is not None:  # None = zostaw stary, "" = skasuj
         changes[CONF_ARM_CODE] = msg["kod"].strip()
     _update(hass, entry, **changes)
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "sekurak/sensor/test",
+        vol.Required("entry_id"): str,
+        vol.Required("sensor_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_test_sensor(hass: HomeAssistant, connection, msg) -> None:
+    """Test: pełny alarm na fon z nazwą czujnika (bez syreny i innych encji)."""
+    entry = _entry(hass, msg["entry_id"])
+    sek = hass.data.get(DOMAIN, {}).get(msg["entry_id"]) if entry else None
+    s = next((x for x in (entry.options.get(CONF_SENSORS, []) if entry else []) if x.get("id") == msg["sensor_id"]), None)
+    if sek is None or s is None:
+        connection.send_error(msg["id"], "not_found", "Nie ma takiego czujnika")
+        return
+    sek.log(s.get("name", ""), s.get("entity_id", ""), None, "TEST z karty – alarm wysłany")
+    await sek.async_start(s.get("typ", "alarm"), s.get("name"))
     connection.send_result(msg["id"], {})

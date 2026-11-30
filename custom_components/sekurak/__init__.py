@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from time import time as _now_ts
 import logging
 import secrets
 from uuid import uuid4
@@ -99,6 +101,12 @@ class Sekurak:
         self._auto_unsub = None
         self.auto_at: float | None = None  # timestamp (UTC) planowanego uzbrojenia
         self._was_away = False
+        # czuwanie: czas na wyjście minął, gdy centrala jeszcze odliczała ("arming")
+        self._check_on_armed = False
+        # ostatnie zdarzenia (przeżywają przeładowanie wpisu)
+        self.events: deque = hass.data.setdefault(f"{DOMAIN}_events", {}).setdefault(
+            entry.entry_id, deque(maxlen=30)
+        )
         self._exit_unsub = None
 
     @property
@@ -299,25 +307,45 @@ class Sekurak:
             self._exit_unsub = None
 
     @callback
+    def log(self, name: str, entity: str, state: str | None, wynik: str) -> None:
+        self.events.appendleft(
+            {"t": _now_ts(), "name": name, "entity_id": entity, "state": state, "wynik": wynik}
+        )
+
+    def _arm_state(self) -> str:
+        st = self.hass.states.get(self.arm_entity) if self.arm_entity else None
+        return st.state if st else "brak encji"
+
+    @callback
     def _armed(self) -> None:
         """Uzbrojono: odlicz czas na wyjście, potem sprawdź wszystkie czujniki Alarmu."""
         self._cancel_exit()
         self._cancel_auto()
+        self._check_on_armed = False
         delay = max(0, self.exit_delay)
         self._in_exit = delay > 0
         _LOGGER.info("Sekurak: uzbrojono, czas na wyjście %s s", delay)
+        self.log("Czuwanie", self.arm_entity or "", self._arm_state(), f"start czasu na wyjście ({delay} s)")
         self._exit_unsub = async_call_later(self.hass, delay, self._check_after_exit)
 
     @callback
     def _check_after_exit(self, _now) -> None:
         self._exit_unsub = None
         self._in_exit = False
+        if self.arm_entity and not is_armed(self._arm_state()):
+            # centrala jeszcze odlicza swoje (arming) – sprawdzimy, gdy się uzbroi
+            self._check_on_armed = self._arm_state() == "arming"
+            return
+        self._check_on_armed = False
+        self.log("Czuwanie", self.arm_entity or "", self._arm_state(), "koniec czasu na wyjście – czuwa")
         for s in self.sensors:
             if s.get("typ") != "alarm":
                 continue
             st = self.hass.states.get(s["entity_id"])
             if sensor_active(st.state if st else None, bool(s.get("invert"))):
                 _LOGGER.info("Sekurak: po uzbrojeniu %s w złym stanie -> alarm", s["entity_id"])
+                self.log(s.get("name", ""), s["entity_id"], st.state if st else None,
+                         "alarm wysłany (zły stan po uzbrojeniu)")
                 self.hass.async_create_task(self._trigger(s))
 
     # ---------- auto-uzbrojenie (wszyscy wyszli z domu) ----------
@@ -368,6 +396,7 @@ class Sekurak:
         self.auto_at = None
         if not self.auto_enabled or not self.everyone_away():
             return
+        self.log("Auto-uzbrojenie", self.arm_entity or "", None, "wszyscy poza domem – uzbrajam")
         self.hass.async_create_task(self.async_arm())
 
     async def async_arm(self) -> bool:
@@ -437,16 +466,30 @@ class Sekurak:
         def _changed(event: Event) -> None:
             new = event.data.get("new_state")
             old = event.data.get("old_state")
+            nst = new.state if new else None
+            ost = old.state if old else None
+            if nst == ost:
+                return  # zmiana samych atrybutów
             for s in by_entity.get(event.data["entity_id"], []):
                 inv = bool(s.get("invert"))
-                if not sensor_active(new.state if new else None, inv):
+                name = s.get("name", "")
+                if not sensor_active(nst, inv):
+                    self.log(name, s["entity_id"], nst, "spoczynek – bez alarmu")
                     continue
-                if old is not None and sensor_active(old.state, inv):
+                if old is not None and sensor_active(ost, inv):
+                    self.log(name, s["entity_id"], nst, "dalej alarmowy – bez nowego alarmu")
                     continue  # tylko zmiana na stan alarmowy
                 typ = s["typ"]
                 if typ == "alarm" and not self.alarm_allowed():
+                    if not is_armed(self._arm_state()):
+                        why = f"zignorowane: rozbrojone (czuwanie: {self._arm_state()})"
+                    else:
+                        why = "zignorowane: czas na wyjście"
+                    _LOGGER.info("Sekurak: %s (%s) %s", name, s["entity_id"], why)
+                    self.log(name, s["entity_id"], nst, why)
                     continue
-                _LOGGER.info("Sekurak: %s (%s) -> %s", s.get("name"), s["entity_id"], typ)
+                _LOGGER.info("Sekurak: %s (%s) -> %s", name, s["entity_id"], typ)
+                self.log(name, s["entity_id"], nst, f"alarm wysłany ({TYPES.get(typ, typ)})")
                 self.hass.async_create_task(self._trigger(s))
 
         if by_entity:
@@ -460,12 +503,29 @@ class Sekurak:
             def _arm_changed(event: Event) -> None:
                 new = event.data.get("new_state")
                 old = event.data.get("old_state")
-                now_armed = is_armed(new.state if new else None)
-                was_armed = is_armed(old.state if old else None)
-                if now_armed and not was_armed:
+                nst = new.state if new else None
+                ost = old.state if old else None
+                if nst == ost:
+                    return
+                now_armed = is_armed(nst)
+                was_armed = is_armed(ost)
+                panel = arm.startswith("alarm_control_panel.")
+                if panel and nst == "arming":
+                    # centrala zaczęła swój czas na wyjście – nasz liczymy od teraz
                     self._armed()
+                elif now_armed and not was_armed:
+                    if panel and ost == "arming":
+                        # czas na wyjście już leci od "arming"
+                        if self._check_on_armed:
+                            self._check_after_exit(None)
+                        elif not self._exit_unsub:
+                            self._armed()  # np. restart HA w trakcie "arming"
+                    else:
+                        self._armed()
                 elif not now_armed:
+                    self._check_on_armed = False
                     self._cancel_exit()
+                    self.log("Czuwanie", arm, nst, "rozbrojone")
 
             self._unsubs.append(async_track_state_change_event(self.hass, [arm], _arm_changed))
             st = self.hass.states.get(arm)
@@ -483,6 +543,8 @@ class Sekurak:
             body = {}
         typy = [t for t in (body.get("typy") or []) if t in TYPES]
         _LOGGER.info("Sekurak: webhook wyciszenia, typy: %s", typy or "test")
+        if typy:
+            self.log("Telefon", "", None, "wyciszono: " + ", ".join(TYPES.get(t, t) for t in typy))
         for typ in typy:
             # telefon już wyciszył – nie wysyłamy mu STOP
             await self.async_stop(typ, notify_phone=False)
